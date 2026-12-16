@@ -41,6 +41,14 @@ jobs:
       run: python3 Tests/check-architecture.py
     - name: Test activity scheduling and presentation
       run: bash Tests/run-activity-tests.sh
+    - name: Test music spectrum analysis and state
+      run: bash Tests/run-music-spectrum-tests.sh
+    - name: Test horizontal paging gesture state machine
+      run: bash Tests/run-paging-gesture-tests.sh
+    - name: Test app icon resolution
+      run: bash Tests/run-app-icon-tests.sh
+    - name: Test release scripts
+      run: python3 -m unittest discover -s .github/scripts/tests
     - # TODO: pin to immutable SHA
       uses: mxcl/xcodebuild@d3ee9b419c1be9a988086c58fe0988f32d99cfc5 # v3.6.0
       with:

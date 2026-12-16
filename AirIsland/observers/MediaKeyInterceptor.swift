@@ -10,8 +10,10 @@ import ApplicationServices
 import Defaults
 import AVFoundation
 import Carbon
+import OSLog
 
 private let kSystemDefinedEventType = CGEventType(rawValue: 14)!
+private let mediaKeyLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "AirIsland", category: "MediaKeyInterceptor")
 
 final class MediaKeyInterceptor {
     static let shared = MediaKeyInterceptor()
@@ -28,6 +30,7 @@ final class MediaKeyInterceptor {
     
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var startGeneration: UInt64 = 0
     private let step: Float = 1.0 / 16.0
     private var audioPlayer: AVAudioPlayer?
     private var consumedBrightnessKeys = Set<CGKeyCode>()
@@ -46,6 +49,7 @@ final class MediaKeyInterceptor {
     
     // MARK: - Event Tap
     
+    @MainActor
     func start(promptIfNeeded: Bool = false) async {
         guard eventTap == nil else { return }
         
@@ -54,13 +58,17 @@ final class MediaKeyInterceptor {
             stop()
             return
         }
+
+        startGeneration &+= 1
+        let generation = startGeneration
         
         // Check accessibility authorization
         let authorized = await XPCHelperClient.shared.isAccessibilityAuthorized()
+        guard startGeneration == generation, eventTap == nil, Defaults[.hudReplacement] else { return }
         if !authorized {
             if promptIfNeeded {
                 let granted = await ensureAccessibilityAuthorization(promptIfNeeded: true)
-                guard granted else { return }
+                guard granted, startGeneration == generation, eventTap == nil, Defaults[.hudReplacement] else { return }
             } else {
                 return
             }
@@ -75,7 +83,7 @@ final class MediaKeyInterceptor {
             options: .defaultTap,
             eventsOfInterest: mask,
             callback: { _, _, cgEvent, userInfo in
-                guard let userInfo else { return Unmanaged.passRetained(cgEvent) }
+                guard let userInfo else { return Unmanaged.passUnretained(cgEvent) }
                 let interceptor = Unmanaged<MediaKeyInterceptor>.fromOpaque(userInfo).takeUnretainedValue()
                 return interceptor.handleEvent(cgEvent)
             },
@@ -91,9 +99,12 @@ final class MediaKeyInterceptor {
         }
     }
     
+    @MainActor
     func stop() {
+        startGeneration &+= 1
         if let eventTap {
             CGEvent.tapEnable(tap: eventTap, enable: false)
+            CFMachPortInvalidate(eventTap)
         }
         if let runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
@@ -106,26 +117,26 @@ final class MediaKeyInterceptor {
     // MARK: - Event Handling
     
     private func handleEvent(_ cgEvent: CGEvent) -> Unmanaged<CGEvent>? {
-        if cgEvent.type == .tapDisabledByTimeout {
+        if cgEvent.type == .tapDisabledByTimeout || cgEvent.type == .tapDisabledByUserInput {
             consumedBrightnessKeys.removeAll()
             if Defaults[.hudReplacement], let eventTap { CGEvent.tapEnable(tap: eventTap, enable: true) }
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         // HHKB Fn+O/P and legacy Mac brightness keys arrive as F14/F15,
         // not as NX system-defined media events. Pair only consumed key-ups.
         if cgEvent.type == .keyDown || cgEvent.type == .keyUp {
             let code = CGKeyCode(cgEvent.getIntegerValueField(.keyboardEventKeycode))
             guard code == CGKeyCode(kVK_F14) || code == CGKeyCode(kVK_F15) else {
-                return Unmanaged.passRetained(cgEvent)
+                return Unmanaged.passUnretained(cgEvent)
             }
             if cgEvent.type == .keyUp {
-                return consumedBrightnessKeys.remove(code) != nil ? nil : Unmanaged.passRetained(cgEvent)
+                return consumedBrightnessKeys.remove(code) != nil ? nil : Unmanaged.passUnretained(cgEvent)
             }
             let flags = cgEvent.flags
             let option = flags.contains(.maskAlternate)
             let shift = flags.contains(.maskShift)
             guard !flags.contains(.maskCommand), !flags.contains(.maskControl), !(option && !shift) else {
-                return Unmanaged.passRetained(cgEvent)
+                return Unmanaged.passUnretained(cgEvent)
             }
             consumedBrightnessKeys.insert(code)
             handleKeyPress(keyType: code == CGKeyCode(kVK_F14) ? .brightnessDown : .brightnessUp,
@@ -134,12 +145,12 @@ final class MediaKeyInterceptor {
         }
         // Ensure the CGEvent has a valid type before converting to NSEvent
         guard cgEvent.type != .null else {
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         guard let nsEvent = NSEvent(cgEvent: cgEvent),
               nsEvent.type == .systemDefined,
               nsEvent.subtype.rawValue == 8 else {
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         
         let data1 = nsEvent.data1
@@ -149,7 +160,7 @@ final class MediaKeyInterceptor {
         // 0xA = key down, 0xB = key up. Only handle key down.
         guard stateByte == 0xA,
               let keyType = NXKeyType(rawValue: keyCode) else {
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         
         let flags = nsEvent.modifierFlags
@@ -160,7 +171,7 @@ final class MediaKeyInterceptor {
         // Leave native Option shortcuts to macOS; Option+Shift fine adjustment
         // continues through the normal media-key path below.
         if option && !shift {
-            return Unmanaged.passRetained(cgEvent)
+            return Unmanaged.passUnretained(cgEvent)
         }
         
         // Handle normal key press
@@ -175,12 +186,11 @@ final class MediaKeyInterceptor {
         if FileManager.default.fileExists(atPath: defaultPath) {
             do {
                 audioPlayer = try AVAudioPlayer(contentsOf: URL(fileURLWithPath: defaultPath))
-                print("🔊 [MediaKeyInterceptor] Loaded default Bezel audio from: \(defaultPath)")
             } catch {
-                print("⚠️ [MediaKeyInterceptor] Failed to init AVAudioPlayer with default path \(defaultPath): \(error.localizedDescription)")
+                mediaKeyLogger.warning("Failed to init AVAudioPlayer for bezel feedback: \(error.localizedDescription, privacy: .public)")
             }
         } else {
-            print("⚠️ [MediaKeyInterceptor] Default bezel audio not found at: \(defaultPath)")
+            mediaKeyLogger.debug("Default bezel audio not found at \(defaultPath, privacy: .public)")
         }
 
         if let player = audioPlayer {
@@ -191,19 +201,12 @@ final class MediaKeyInterceptor {
     }
 
     private func playFeedbackSound() {
-        guard let feedback = UserDefaults.standard.persistentDomain(forName: "NSGlobalDomain")?["com.apple.sound.beep.feedback"] as? Int,
-              feedback == 1 else { return }
+        var exists: DarwinBoolean = false
+        let feedback = CFPreferencesGetAppIntegerValue("com.apple.sound.beep.feedback" as CFString, kCFPreferencesAnyApplication, &exists)
+        guard exists.boolValue, feedback == 1 else { return }
 
         prepareAudioPlayerIfNeeded()
-        guard let player = audioPlayer else {
-            print("⚠️ [MediaKeyInterceptor] No audio player available to play feedback sound")
-            return
-        }
-        if let url = player.url {
-            print("🔊 [MediaKeyInterceptor] Playing feedback sound from: \(url.path)")
-        } else {
-            print("🔊 [MediaKeyInterceptor] Playing feedback sound (no url available for AVAudioPlayer)")
-        }
+        guard let player = audioPlayer else { return }
         if player.isPlaying {
             player.stop()
             player.currentTime = 0

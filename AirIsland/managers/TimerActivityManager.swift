@@ -9,6 +9,7 @@ final class TimerActivityManager {
     static let shared = TimerActivityManager()
     private let storageKey = "AirIsland.timerSession.v1"
     private var session: TimerSession?
+    private var lastPersistedData: Data?
     private var deadlineTask: Task<Void, Never>?
     private var observers = Set<AnyCancellable>()
 
@@ -16,9 +17,10 @@ final class TimerActivityManager {
         if Defaults[.timerActivityEnabled], let data = UserDefaults.standard.data(forKey: storageKey),
            let saved = try? JSONDecoder().decode(TimerSession.self, from: data), saved.isValid {
             session = saved
+            lastPersistedData = data
         }
         synchronize()
-        Defaults.publisher(.timerActivityEnabled).sink { [weak self] change in
+        Defaults.publisher(.timerActivityEnabled, options: []).sink { [weak self] change in
             Task { @MainActor in if !change.newValue && !Defaults[.timerActivityEnabled] { self?.cancel() } }
         }.store(in: &observers)
         NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
@@ -57,8 +59,14 @@ final class TimerActivityManager {
         if var current = session {
             current.finishIfDue(at: Date())
             session = current
-            if let data = try? JSONEncoder().encode(current) { UserDefaults.standard.set(data, forKey: storageKey) }
-        } else { UserDefaults.standard.removeObject(forKey: storageKey) }
+            if let data = try? JSONEncoder().encode(current), data != lastPersistedData {
+                lastPersistedData = data
+                UserDefaults.standard.set(data, forKey: storageKey)
+            }
+        } else if lastPersistedData != nil || UserDefaults.standard.object(forKey: storageKey) != nil {
+            lastPersistedData = nil
+            UserDefaults.standard.removeObject(forKey: storageKey)
+        }
         ActivityCoordinator.shared.setTimer(session)
         guard let current = session, current.phase == .running else { return }
         let id = current.id

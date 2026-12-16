@@ -1,5 +1,8 @@
 import Foundation
 import IOKit.ps
+import OSLog
+
+private let batteryLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "AirIsland", category: "Battery")
 
 /// Manages and monitors battery status changes on the device
 /// - Note: This class uses the IOKit framework to monitor battery status
@@ -8,7 +11,7 @@ class BatteryActivityManager {
     static let shared = BatteryActivityManager()
 
     private var batterySource: CFRunLoopSource?
-    private var observers: [(BatteryEvent) -> Void] = []
+    private var observers: [UUID: (BatteryEvent) -> Void] = [:]
     private var previousBatteryInfo: BatteryInfo?
 
     enum BatteryEvent {
@@ -64,13 +67,13 @@ class BatteryActivityManager {
             return
         }
         batterySource = powerSource
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), powerSource, .defaultMode)
+        CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, .defaultMode)
     }
 
     /// Stops monitoring battery changes
     private func stopMonitoring() {
         if let powerSource = batterySource {
-            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), powerSource, .defaultMode)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), powerSource, .defaultMode)
             batterySource = nil
         }
     }
@@ -180,7 +183,7 @@ class BatteryActivityManager {
                 throw BatteryError.batteryParameterMissing("Max capacity")
             }
             
-            guard let isCharging = description["Is Charging"] as? Bool else {
+            guard let isCharging = description[kIOPSIsChargingKey] as? Bool else {
                 throw BatteryError.batteryParameterMissing("Charging state")
             }
             
@@ -200,16 +203,16 @@ class BatteryActivityManager {
             return batteryInfo
             
         } catch BatteryError.powerSourceUnavailable {
-            print("⚠️ Error: Power source information unavailable")
+            batteryLogger.debug("Power source information unavailable")
             return defaultBatteryInfo
         } catch BatteryError.batteryInfoUnavailable(let reason) {
-            print("⚠️ Error: Battery information unavailable - \(reason)")
+            batteryLogger.debug("Battery information unavailable: \(reason, privacy: .public)")
             return defaultBatteryInfo
         } catch BatteryError.batteryParameterMissing(let parameter) {
-            print("⚠️ Error: Battery parameter missing - \(parameter)")
+            batteryLogger.debug("Battery parameter missing: \(parameter, privacy: .public)")
             return defaultBatteryInfo
         } catch {
-            print("⚠️ Error: Unexpected error getting battery info - \(error.localizedDescription)")
+            batteryLogger.error("Unexpected error getting battery info: \(error.localizedDescription, privacy: .public)")
             return defaultBatteryInfo
         }
     }
@@ -217,16 +220,16 @@ class BatteryActivityManager {
     /// Adds an observer to listen to battery changes
     /// - Parameter observer: The observer closure to be called on battery events
     /// - Returns: The ID of the observer for later removal
-    func addObserver(_ observer: @escaping (BatteryEvent) -> Void) -> Int {
-        observers.append(observer)
-        return observers.count - 1
+    func addObserver(_ observer: @escaping (BatteryEvent) -> Void) -> UUID {
+        let id = UUID()
+        observers[id] = observer
+        return id
     }
 
     /// Removes an observer by its ID
     /// - Parameter id: The ID of the observer to be removed
-    func removeObserver(byId id: Int) {
-        guard id >= 0 && id < observers.count else { return }
-        observers.remove(at: id)
+    func removeObserver(byId id: UUID) {
+        observers.removeValue(forKey: id)
     }
     
     /// Notifies all observers of a battery event
@@ -234,7 +237,7 @@ class BatteryActivityManager {
     private func notifyObservers(event: BatteryEvent) {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            for observer in self.observers {
+            for observer in self.observers.values {
                 observer(event)
             }
         }

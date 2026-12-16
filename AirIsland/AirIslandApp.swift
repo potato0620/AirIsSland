@@ -36,15 +36,18 @@ struct AirIslandApp: App {
     }
 }
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
     var windows: [String: NSWindow] = [:] // UUID -> NSWindow
     var viewModels: [String: IslandViewModel] = [:] // UUID -> IslandViewModel
     var window: NSWindow?
     let vm: IslandViewModel = .init()
-    @ObservedObject var coordinator = IslandWindowCoordinator.shared
+    private let coordinator = IslandWindowCoordinator.shared
     var closeNotchTask: Task<Void, Never>?
     private var previousScreens: [NSScreen]?
     private var onboardingWindowController: NSWindowController?
+    private var onboardingCloseObserver: Any?
+    private var notificationObservers: [Any] = []
     private var screenLockedObserver: Any?
     private var screenUnlockedObserver: Any?
     private var isScreenLocked: Bool = false
@@ -55,6 +58,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         NotificationCenter.default.removeObserver(self)
+        notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        notificationObservers.removeAll()
+        if let observer = onboardingCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            onboardingCloseObserver = nil
+        }
         if let observer = screenLockedObserver {
             DistributedNotificationCenter.default().removeObserver(observer)
             screenLockedObserver = nil
@@ -134,9 +143,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 window.close()
                 NotchSpaceManager.shared.notchSpace.windows.remove(window)
             }
+            viewModels.values.forEach { $0.destroy() }
             windows.removeAll()
             viewModels.removeAll()
         } else if let window = window {
+            vm.editingFocusCancellable?.cancel()
+            vm.editingFocusCancellable = nil
             window.close()
             NotchSpaceManager.shared.notchSpace.windows.remove(window)
             self.window = nil
@@ -162,7 +174,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         // The nonactivating panel only takes keyboard focus for explicit text editing.
-        viewModel.$isEditingActivity
+        // Replace any previous window subscription so rebuilding the single-display window never accumulates sinks.
+        viewModel.editingFocusCancellable = viewModel.$isEditingActivity
             .removeDuplicates()
             .filter { $0 }
             // @Published sends during willSet, potentially inside a SwiftUI
@@ -175,7 +188,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                       window.isVisible, window.alphaValue > 0, !window.isKeyWindow else { return }
                 window.makeKey()
             }
-            .store(in: &viewModel.cancellables)
 
         window.orderFrontRegardless()
         NotchSpaceManager.shared.notchSpace.windows.insert(window)
@@ -201,6 +213,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         _ = TimerActivityManager.shared
         _ = RemindersActivityManager.shared
         _ = MusicSpectrumSource.shared
+        _ = BatteryStatusViewModel.shared
 
         NotificationCenter.default.addObserver(
             self,
@@ -209,40 +222,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil
         )
 
-        NotificationCenter.default.addObserver(
-            forName: Notification.Name.selectedScreenChanged, object: nil, queue: nil
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: Notification.Name.selectedScreenChanged, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.adjustWindowPosition(changeAlpha: true)
             }
-        }
+        })
 
-        NotificationCenter.default.addObserver(
-            forName: Notification.Name.notchHeightChanged, object: nil, queue: nil
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: Notification.Name.notchHeightChanged, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
                 self?.adjustWindowPosition()
             }
-        }
+        })
 
-        NotificationCenter.default.addObserver(
-            forName: Notification.Name.automaticallySwitchDisplayChanged, object: nil, queue: nil
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: Notification.Name.automaticallySwitchDisplayChanged, object: nil, queue: .main
         ) { [weak self] _ in
-            guard let self = self, let window = self.window else { return }
             Task { @MainActor in
+                guard let self, let window = self.window else { return }
                 window.alphaValue = self.coordinator.selectedScreenUUID == self.coordinator.preferredScreenUUID ? 1 : 0
             }
-        }
+        })
 
-        NotificationCenter.default.addObserver(
-            forName: Notification.Name.showOnAllDisplaysChanged, object: nil, queue: nil
+        notificationObservers.append(NotificationCenter.default.addObserver(
+            forName: Notification.Name.showOnAllDisplaysChanged, object: nil, queue: .main
         ) { [weak self] _ in
             Task { @MainActor in
-                guard let self = self else { return }
+                guard let self else { return }
                 self.cleanupWindows(shouldInvert: true)
                 self.adjustWindowPosition(changeAlpha: true)
             }
-        }
+        })
 
         // Use closure-based observers for DistributedNotificationCenter and keep tokens for removal
         screenLockedObserver = DistributedNotificationCenter.default().addObserver(
@@ -271,20 +284,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         KeyboardShortcuts.onKeyDown(for: .toggleNotchOpen) { [weak self] in
-            Task { [weak self] in
-                guard let self = self else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
 
                 let mouseLocation = NSEvent.mouseLocation
-
                 var viewModel = self.vm
+                var targetWindow = self.window
 
                 if Defaults[.showOnAllDisplays] {
-                    for screen in NSScreen.screens {
-                        if screen.frame.contains(mouseLocation) {
-                            if let uuid = screen.displayUUID, let screenViewModel = self.viewModels[uuid] {
-                                viewModel = screenViewModel
-                                break
-                            }
+                    for screen in NSScreen.screens where screen.frame.contains(mouseLocation) {
+                        if let uuid = screen.displayUUID, let screenViewModel = self.viewModels[uuid] {
+                            viewModel = screenViewModel
+                            targetWindow = self.windows[uuid]
+                            break
                         }
                     }
                 }
@@ -294,33 +306,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
                 switch viewModel.notchState {
                 case .closed:
-                    await MainActor.run {
-                        viewModel.open()
-                    }
+                    viewModel.open()
 
-                    let task = Task { [weak viewModel] in
+                    self.closeNotchTask = Task { @MainActor [weak viewModel, weak targetWindow] in
                         do {
                             try await Task.sleep(for: .seconds(3))
-                            await MainActor.run {
-                                viewModel?.close()
-                            }
-                        } catch { }
-                    }
-                    self.closeNotchTask = task
-                case .open:
-                    await MainActor.run {
+                        } catch { return }
+                        guard !Task.isCancelled, let viewModel,
+                              viewModel.notchState == .open, !viewModel.isEditingActivity else { return }
+                        // If the pointer moved into the expanded island, let hover exit own closing.
+                        if let targetWindow, targetWindow.frame.contains(NSEvent.mouseLocation) { return }
                         viewModel.close()
                     }
+                case .open:
+                    viewModel.close()
                 }
             }
         }
 
         if !Defaults[.showOnAllDisplays] {
-            let viewModel = self.vm
-            let window = createIslandWindow(
-                for: NSScreen.main ?? NSScreen.screens.first!, with: viewModel)
-            self.window = window
-            adjustWindowPosition(changeAlpha: true)
+            if let initialScreen = NSScreen.main ?? NSScreen.screens.first {
+                let viewModel = self.vm
+                let window = createIslandWindow(for: initialScreen, with: viewModel)
+                self.window = window
+                adjustWindowPosition(changeAlpha: true)
+            }
         } else {
             adjustWindowPosition(changeAlpha: true)
         }
@@ -446,18 +456,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             window.autorecalculatesKeyViewLoop = true
             window.contentView = NSHostingView(
                 rootView: OnboardingView(
-                    onFinish: {
-                        window.orderOut(nil)
-                        window.close()
+                    onFinish: { [weak self, weak window] in
+                        window?.orderOut(nil)
+                        window?.close()
+                        self?.releaseOnboardingWindow()
                         NSApp.deactivate()
                     },
-                    onOpenSettings: {
-                        window.close()
+                    onOpenSettings: { [weak self, weak window] in
+                        window?.close()
+                        self?.releaseOnboardingWindow()
                         SettingsWindowController.shared.showWindow()
                     }
                 ))
             window.isRestorable = false
             window.identifier = NSUserInterfaceItemIdentifier("OnboardingWindow")
+
+            if let observer = onboardingCloseObserver {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            onboardingCloseObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.releaseOnboardingWindow()
+                }
+            }
 
             onboardingWindowController = NSWindowController(window: window)
         }
@@ -466,6 +489,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         onboardingWindowController?.window?.makeKeyAndOrderFront(nil)
         onboardingWindowController?.window?.orderFrontRegardless()
     }
+
+    private func releaseOnboardingWindow() {
+        if let observer = onboardingCloseObserver {
+            NotificationCenter.default.removeObserver(observer)
+            onboardingCloseObserver = nil
+        }
+        onboardingWindowController?.window?.contentView = nil
+        onboardingWindowController = nil
+    }
 }
 
 extension Notification.Name {
@@ -473,17 +505,4 @@ extension Notification.Name {
     static let notchHeightChanged = Notification.Name("NotchHeightChanged")
     static let showOnAllDisplaysChanged = Notification.Name("showOnAllDisplaysChanged")
     static let automaticallySwitchDisplayChanged = Notification.Name("automaticallySwitchDisplayChanged")
-}
-
-extension CGRect: @retroactive Hashable {
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(origin.x)
-        hasher.combine(origin.y)
-        hasher.combine(size.width)
-        hasher.combine(size.height)
-    }
-
-    public static func == (lhs: CGRect, rhs: CGRect) -> Bool {
-        return lhs.origin == rhs.origin && lhs.size == rhs.size
-    }
 }

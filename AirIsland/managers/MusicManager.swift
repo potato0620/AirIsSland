@@ -7,7 +7,10 @@
 import AppKit
 import Combine
 import Defaults
+import OSLog
 import SwiftUI
+
+private let musicLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "AirIsland", category: "MusicManager")
 
 let defaultImage: NSImage = .init(
     systemSymbolName: "heart.fill",
@@ -41,13 +44,7 @@ class MusicManager: ObservableObject {
     @Published var elapsedTime: TimeInterval = 0
     @Published var timestampDate: Date = .init()
     @Published var playbackRate: Double = 1
-    @Published var isShuffled: Bool = false
-    @Published var repeatMode: RepeatMode = .off
-    @Published var volume: Double = 0.5
-    @Published var volumeControlSupported: Bool = true
     @Published var usingAppIconForArtwork: Bool = false
-    @Published var canFavoriteTrack: Bool = false
-    @Published var isFavoriteTrack: Bool = false
 
     private var artworkData: Data? = nil
     private var artworkTrack = AlbumArtworkTrackTracker()
@@ -55,9 +52,9 @@ class MusicManager: ObservableObject {
     private var pendingArtwork: (image: NSImage, trackIdentifier: UUID)?
 
     // Store last values at the time artwork was changed
-    private var lastArtworkTitle: String = "I'm Handsome"
-    private var lastArtworkArtist: String = "Me"
-    private var lastArtworkAlbum: String = "Self Love"
+    private var lastArtworkTitle: String = ""
+    private var lastArtworkArtist: String = ""
+    private var lastArtworkAlbum: String = ""
     private var lastArtworkBundleIdentifier: String? = nil
     private var lastAnnouncedTrackIdentifier: UUID?
     private var requestedArtworkFlip: (direction: AlbumArtFlipDirection, requestedAt: Date)?
@@ -68,7 +65,6 @@ class MusicManager: ObservableObject {
         // are intentionally ignored without clearing the user's other settings.
         guard let controller = NowPlayingController() else { return }
         activeController = controller
-        canFavoriteTrack = controller.supportsFavorite
 
         controller.playbackStatePublisher
             .receive(on: DispatchQueue.main)
@@ -77,8 +73,6 @@ class MusicManager: ObservableObject {
                 self.updateFromPlaybackState(state)
             }
             .store(in: &controllerCancellables)
-
-        forceUpdate()
     }
 
     public func destroy() {
@@ -123,7 +117,7 @@ class MusicManager: ObservableObject {
         }
         // Check for playback state changes (playing/paused)
         if state.isPlaying != self.isPlaying {
-            NSLog("Playback state changed: \(state.isPlaying ? "Playing" : "Paused")")
+            musicLogger.debug("Playback state changed: \(state.isPlaying ? "Playing" : "Paused", privacy: .public)")
             withAnimation(.smooth) {
                 self.isPlaying = state.isPlaying
             }
@@ -188,9 +182,6 @@ class MusicManager: ObservableObject {
         let timeChanged = state.currentTime != self.elapsedTime
         let durationChanged = state.duration != self.songDuration
         let playbackRateChanged = state.playbackRate != self.playbackRate
-        let shuffleChanged = state.isShuffled != self.isShuffled
-        let repeatModeChanged = state.repeatMode != self.repeatMode
-        let volumeChanged = state.volume != self.volume
         
         if state.title != self.songTitle {
             self.songTitle = state.title
@@ -215,49 +206,17 @@ class MusicManager: ObservableObject {
         if playbackRateChanged {
             self.playbackRate = state.playbackRate
         }
-        
-        if shuffleChanged {
-            self.isShuffled = state.isShuffled
-        }
 
         if state.bundleIdentifier != self.bundleIdentifier {
             self.bundleIdentifier = state.bundleIdentifier
-            // Update volume control support from active controller
-            self.volumeControlSupported = activeController?.supportsVolumeControl ?? false
-        }
-
-        if repeatModeChanged {
-            self.repeatMode = state.repeatMode
-        }
-        if state.isFavorite != self.isFavoriteTrack {
-            self.isFavoriteTrack = state.isFavorite
-        }
-        
-        if volumeChanged {
-            self.volume = state.volume
         }
         
         ActivityCoordinator.shared.setMusicActive(isActive || !isPlayerIdle)
         ActivityCoordinator.shared.setMusicSpectrumSource(bundleIdentifier: state.bundleIdentifier,
                                                          playing: state.isPlaying && !state.isChangingTrack,
                                                          trackIdentifier: trackIdentifier)
-        self.timestampDate = state.lastUpdated
-    }
-
-    func toggleFavoriteTrack() {
-        guard canFavoriteTrack else { return }
-        // Toggle based on current state
-        setFavorite(!isFavoriteTrack)
-    }
-
-    func setFavorite(_ favorite: Bool) {
-        guard canFavoriteTrack else { return }
-        guard let controller = activeController else { return }
-
-        Task { @MainActor in
-            await controller.setFavorite(favorite)
-            try? await Task.sleep(for: .milliseconds(150))
-            await controller.updatePlaybackInfo()
+        if self.timestampDate != state.lastUpdated {
+            self.timestampDate = state.lastUpdated
         }
     }
 
@@ -340,18 +299,6 @@ class MusicManager: ObservableObject {
     }
 
     // MARK: - Public Methods for controlling playback
-    func toggleShuffle() {
-        Task {
-            await activeController?.toggleShuffle()
-        }
-    }
-
-    func toggleRepeat() {
-        Task {
-            await activeController?.toggleRepeat()
-        }
-    }
-    
     func togglePlay() {
         Task {
             if isChangingTrack {
@@ -383,90 +330,23 @@ class MusicManager: ObservableObject {
             await activeController?.seek(to: position)
         }
     }
-    func skip(seconds: TimeInterval) {
-        let newPos = min(max(0, elapsedTime + seconds), songDuration)
-        seek(to: newPos)
-    }
-    
-    func setVolume(to level: Double) {
-        if let controller = activeController {
-            Task {
-                await controller.setVolume(level)
-            }
-        }
-    }
+
     func openMusicApp() {
         guard let bundleID = bundleIdentifier else {
-            print("Error: appBundleIdentifier is nil")
+            musicLogger.debug("openMusicApp skipped: bundleIdentifier is nil")
             return
         }
 
         let workspace = NSWorkspace.shared
         if let appURL = workspace.urlForApplication(withBundleIdentifier: bundleID) {
             let configuration = NSWorkspace.OpenConfiguration()
-            workspace.openApplication(at: appURL, configuration: configuration) { (app, error) in
-                if let error = error {
-                    print("Failed to launch app with bundle ID: \(bundleID), error: \(error)")
-                } else {
-                    print("Launched app with bundle ID: \(bundleID)")
+            workspace.openApplication(at: appURL, configuration: configuration) { _, error in
+                if let error {
+                    musicLogger.error("Failed to launch app \(bundleID, privacy: .public): \(error.localizedDescription, privacy: .public)")
                 }
             }
         } else {
-            print("Failed to find app with bundle ID: \(bundleID)")
-        }
-    }
-
-    func forceUpdate() {
-        // Request immediate update from the active controller
-        Task { [weak self] in
-            if self?.activeController?.isActive() == true {
-                await self?.activeController?.updatePlaybackInfo()
-            }
-        }
-    }
-    
-    
-    func syncVolumeFromActiveApp() async {
-        // Check if bundle identifier is valid and if the app is actually running
-        guard let bundleID = bundleIdentifier, !bundleID.isEmpty,
-              NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == bundleID }) else { return }
-        
-        var script: String?
-        if bundleID == "com.apple.Music" {
-            script = """
-            tell application "Music"
-                if it is running then
-                    get sound volume
-                else
-                    return 50
-                end if
-            end tell
-            """
-        } else if bundleID == "com.spotify.client" {
-            script = """
-            tell application "Spotify"
-                if it is running then
-                    get sound volume
-                else
-                    return 50
-                end if
-            end tell
-            """
-        } else {
-            // For unsupported apps, don't sync volume
-            return
-        }
-        
-        if let volumeScript = script,
-           let result = try? await AppleScriptHelper.execute(volumeScript) {
-            let volumeValue = result.int32Value
-            let currentVolume = Double(volumeValue) / 100.0
-            
-            await MainActor.run {
-                if abs(currentVolume - self.volume) > 0.01 {
-                    self.volume = currentVolume
-                }
-            }
+            musicLogger.warning("Failed to locate app for bundle ID: \(bundleID, privacy: .public)")
         }
     }
 }

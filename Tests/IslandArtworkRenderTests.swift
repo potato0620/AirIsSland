@@ -762,8 +762,16 @@ final class ReminderFocusTestWindow: IslandWindow {
         func send(_ code: Int, down: Bool, flags: CGEventFlags = []) -> Bool {
             let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: down)!
             event.flags = flags
-            if let returned = interceptor.handleEvent(event) { _ = returned.takeRetainedValue(); return false }
-            return true
+            var consumed = false
+            autoreleasepool {
+                if let returned = interceptor.handleEvent(event) {
+                    require(returned.takeUnretainedValue() === event, "Passthrough returned a different CGEvent")
+                    consumed = false
+                } else {
+                    consumed = true
+                }
+            }
+            return consumed
         }
         IslandArtworkRenderProbe.mediaKeys = []
         require(!send(kVK_ANSI_A, down: true) && !send(kVK_F13, down: true), "Ordinary typing/function keys were consumed")
@@ -784,9 +792,28 @@ final class ReminderFocusTestWindow: IslandWindow {
         func media(_ code: Int, state: Int, flags: NSEvent.ModifierFlags = []) -> Bool {
             let event = NSEvent.otherEvent(with: .systemDefined, location: .zero, modifierFlags: flags,
                 timestamp: 0, windowNumber: 0, context: nil, subtype: 8, data1: (code << 16) | (state << 8), data2: 0)!.cgEvent!
-            if let returned = interceptor.handleEvent(event) { _ = returned.takeRetainedValue(); return false }
-            return true
+            var consumed = false
+            autoreleasepool {
+                if let returned = interceptor.handleEvent(event) {
+                    require(returned.takeUnretainedValue() === event, "Passthrough returned a different CGEvent")
+                    consumed = false
+                } else {
+                    consumed = true
+                }
+            }
+            return consumed
         }
+        // Verify repeated passthrough never accumulates CGEvent retains.
+        let leakProbe = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_A), keyDown: true)!
+        autoreleasepool { _ = interceptor.handleEvent(leakProbe) }
+        let baselineRetainCount = CFGetRetainCount(leakProbe)
+        for _ in 0..<32 {
+            autoreleasepool {
+                let returned = interceptor.handleEvent(leakProbe)
+                require(returned?.takeUnretainedValue() === leakProbe, "Passthrough lost CGEvent identity")
+            }
+        }
+        require(CFGetRetainCount(leakProbe) == baselineRetainCount, "Repeated passthrough leaked CGEvent retains")
         require(media(0, state: 0xA) && media(1, state: 0xA) && media(7, state: 0xA), "Existing volume/mute path regressed")
         require(Array(IslandArtworkRenderProbe.mediaKeys.suffix(3)) == ["0:1", "1:1", "7:1"], "Volume actions were remapped")
         require(!media(0, state: 0xB) && !media(0, state: 0xA, flags: .option), "Native media shortcuts were swallowed")

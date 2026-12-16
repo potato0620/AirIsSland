@@ -248,7 +248,7 @@ struct SpringAlbumArtwork: View {
     }
 }
 
-private struct AlbumArtworkFlipFace: AnimatableModifier {
+private struct AlbumArtworkFlipFace: ViewModifier, Animatable {
     var angle: Double
 
     var animatableData: Double {
@@ -403,14 +403,16 @@ struct MusicSliderView: View {
     var onValueChange: (Double) -> Void
 
 
+    private var safeDuration: Double {
+        duration.isFinite ? max(0, duration) : 0
+    }
+
     var body: some View {
         VStack {
             CustomSlider(
                 value: Binding(get: { displayedValue }, set: { sliderValue = $0 }),
-                range: 0...duration,
-                color: Defaults[.sliderColor] == SliderColorEnum.albumArt
-                    ? Color(nsColor: color).ensureMinimumBrightness(factor: 0.8)
-                    : Defaults[.sliderColor] == SliderColorEnum.accent ? .effectiveAccent : .white,
+                range: 0...safeDuration,
+                color: .white,
                 dragging: $dragging,
                 lastDragged: $lastDragged,
                 resetsForTrackChange: isChangingTrack,
@@ -422,7 +424,7 @@ struct MusicSliderView: View {
             HStack {
                 Text(timeString(from: displayedValue))
                 Spacer()
-                Text(timeString(from: duration))
+                Text(timeString(from: safeDuration))
             }
             .fontWeight(.medium)
             .foregroundColor(
@@ -443,12 +445,16 @@ struct MusicSliderView: View {
         // Local state belongs only to a user's seek. Playback and duration must
         // render from the same update, without waiting for a later timeline tick.
         let holdsSeek = dragging || timestampDate < lastDragged
-        return min(max(0, holdsSeek ? sliderValue : estimatedPosition), duration)
+        let raw = holdsSeek ? sliderValue : estimatedPosition
+        let safeRaw = raw.isFinite ? raw : 0
+        return min(max(0, safeRaw), safeDuration)
     }
 
     func timeString(from seconds: Double) -> String {
-        let totalMinutes = Int(seconds) / 60
-        let remainingSeconds = Int(seconds) % 60
+        let clamped = seconds.isFinite ? max(0, seconds) : 0
+        let totalSeconds = Int(clamped)
+        let totalMinutes = totalSeconds / 60
+        let remainingSeconds = totalSeconds % 60
         let hours = totalMinutes / 60
         let minutes = totalMinutes % 60
 
@@ -503,6 +509,7 @@ struct CustomSlider: View {
                         withAnimation(IslandAnimations.animation(reduceMotion: reduceMotion)) {
                             dragging = true
                         }
+                        guard width > 0 else { return }
                         let newValue = range.lowerBound + Double(gesture.location.x / width) * rangeSpan
                         value = min(max(newValue, range.lowerBound), range.upperBound)
                         onDragChange?(value)

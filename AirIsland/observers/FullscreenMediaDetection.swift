@@ -17,8 +17,26 @@ final class FullscreenMediaDetector: ObservableObject {
     @Published var fullscreenStatus: [String: Bool] = [:]
     
     private var monitorTask: Task<Void, Never>?
+    private var lastSpaces: [MacroVisionKit.FullScreenMonitor.SpaceInfo] = []
+    private var cancellables = Set<AnyCancellable>()
     
     private init() {
+        Defaults.publisher(.hideNotchOption, options: [])
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.updateStatus(with: self.lastSpaces)
+                }
+            }
+            .store(in: &cancellables)
+        MusicManager.shared.$bundleIdentifier
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.updateStatus(with: self.lastSpaces)
+            }
+            .store(in: &cancellables)
         startMonitoring()
     }
     
@@ -36,21 +54,33 @@ final class FullscreenMediaDetector: ObservableObject {
     }
     
     private func updateStatus(with spaces: [MacroVisionKit.FullScreenMonitor.SpaceInfo]) {
+        lastSpaces = spaces
+        let option = Defaults[.hideNotchOption]
+        let musicSourceBundle = MusicManager.shared.bundleIdentifier
         var newStatus: [String: Bool] = [:]
         
         for space in spaces {
             if let uuid = space.screenUUID {
                 let shouldDetect: Bool
-                if Defaults[.hideNotchOption] == .nowPlayingOnly, let musicSourceBundle = MusicManager.shared.bundleIdentifier  {
-                    shouldDetect = space.runningApps.contains(musicSourceBundle)
-                } else {
+                switch option {
+                case .never:
+                    shouldDetect = false
+                case .always:
                     shouldDetect = true
+                case .nowPlayingOnly:
+                    if let musicSourceBundle {
+                        shouldDetect = space.runningApps.contains(musicSourceBundle)
+                    } else {
+                        shouldDetect = false
+                    }
                 }
                 newStatus[uuid] = shouldDetect
             }
         }
         
-        self.fullscreenStatus = newStatus
+        if self.fullscreenStatus != newStatus {
+            self.fullscreenStatus = newStatus
+        }
     }
 }
 

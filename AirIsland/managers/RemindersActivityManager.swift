@@ -18,19 +18,20 @@ final class RemindersActivityManager: ObservableObject {
     private var fetchRequest: Any?
     private var generation = ReminderFetchGeneration()
     private var loadedSelection = ReminderListSelection()
+    private var coalescedRefreshTask: Task<Void, Never>?
     private var observers = Set<AnyCancellable>()
 
     private init() {
-        Defaults.publisher(.remindersActivityEnabled).sink { [weak self] _ in
+        Defaults.publisher(.remindersActivityEnabled, options: []).sink { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }.store(in: &observers)
-        Defaults.publisher(.reminderListIdentifier).sink { [weak self] _ in
+        Defaults.publisher(.reminderListIdentifier, options: []).sink { [weak self] _ in
             Task { @MainActor in self?.refresh() }
         }.store(in: &observers)
         NotificationCenter.default.publisher(for: .EKEventStoreChanged)
             .merge(with: NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification))
             .merge(with: NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification))
-            .sink { [weak self] _ in Task { @MainActor in self?.refresh() } }
+            .sink { [weak self] _ in Task { @MainActor in self?.scheduleCoalescedRefresh() } }
             .store(in: &observers)
         refresh()
     }
@@ -61,6 +62,8 @@ final class RemindersActivityManager: ObservableObject {
     }
 
     func refresh() {
+        coalescedRefreshTask?.cancel()
+        coalescedRefreshTask = nil
         let selection = currentSelection
         if selection != loadedSelection {
             ActivityCoordinator.shared.setReminders([])
@@ -199,8 +202,26 @@ final class RemindersActivityManager: ObservableObject {
             .sorted { $0.displayTitle == $1.displayTitle ? $0.id < $1.id : $0.displayTitle.localizedStandardCompare($1.displayTitle) == .orderedAscending }
     }
 
+    private func scheduleCoalescedRefresh() {
+        coalescedRefreshTask?.cancel()
+        coalescedRefreshTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.refresh()
+        }
+    }
+
     private func save(_ reminder: EKReminder) -> Bool {
-        do { try store.save(reminder, commit: true); refresh(); return true }
+        do {
+            try store.save(reminder, commit: true)
+            // Invalidate in-flight queries immediately so stale fetches cannot overwrite committed writes,
+            // and coalesce the follow-up refresh with the resulting EKEventStoreChanged notification.
+            _ = generation.invalidate()
+            if let fetchRequest { store.cancelFetchRequest(fetchRequest) }
+            fetchRequest = nil
+            scheduleCoalescedRefresh()
+            return true
+        }
         catch { errorMessage = error.localizedDescription; return false }
     }
 }

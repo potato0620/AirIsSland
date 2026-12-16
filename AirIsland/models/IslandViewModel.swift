@@ -9,9 +9,10 @@ import Combine
 import Defaults
 import SwiftUI
 
+@MainActor
 class IslandViewModel: NSObject, ObservableObject {
-    @ObservedObject var coordinator = IslandWindowCoordinator.shared
-    @ObservedObject var detector = FullscreenMediaDetector.shared
+    let coordinator = IslandWindowCoordinator.shared
+    let detector = FullscreenMediaDetector.shared
 
     private var animation: Animation? {
         IslandAnimations.animation(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
@@ -21,8 +22,9 @@ class IslandViewModel: NSObject, ObservableObject {
     @Published var isEditingActivity = false
 
     var cancellables: Set<AnyCancellable> = []
+    var editingFocusCancellable: AnyCancellable?
     
-    @Published var hideOnClosed: Bool = true
+    @Published var hideOnClosed: Bool = false
 
 
     @Published var screenUUID: String?
@@ -39,11 +41,9 @@ class IslandViewModel: NSObject, ObservableObject {
                height: expandedNotchSize.height + shadowPadding)
     }
     
-    deinit {
-        destroy()
-    }
-
     func destroy() {
+        editingFocusCancellable?.cancel()
+        editingFocusCancellable = nil
         cancellables.forEach { $0.cancel() }
         cancellables.removeAll()
     }
@@ -107,9 +107,6 @@ class IslandViewModel: NSObject, ObservableObject {
     func open() {
         self.notchSize = expandedNotchSize
         self.notchState = .open
-        
-        // Force music information update when notch is opened
-        MusicManager.shared.forceUpdate()
     }
 
     func close() {

@@ -71,8 +71,8 @@ class IslandWindowCoordinator: ObservableObject {
             }
         }
 
-        // Observe changes to hudReplacement
-        hudReplacementCancellable = Defaults.publisher(.hudReplacement)
+        // Observe user changes to hudReplacement (initial startup is handled once below).
+        hudReplacementCancellable = Defaults.publisher(.hudReplacement, options: [])
             .sink { [weak self] change in
                 Task { @MainActor in
                     guard let self = self else { return }

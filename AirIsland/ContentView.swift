@@ -11,7 +11,6 @@ import Combine
 import Defaults
 import KeyboardShortcuts
 import SwiftUI
-import SwiftUIIntrospect
 
 @MainActor
 struct ContentView: View {
@@ -24,9 +23,6 @@ struct ContentView: View {
 
     @ObservedObject var coordinator = IslandWindowCoordinator.shared
     @ObservedObject var musicManager = MusicManager.shared
-    @ObservedObject var batteryModel = BatteryStatusViewModel.shared
-    @ObservedObject var brightnessManager = BrightnessManager.shared
-    @ObservedObject var volumeManager = VolumeManager.shared
     @State private var hoverTask: Task<Void, Never>?
     @State private var isHovering: Bool = false
 
@@ -228,21 +224,13 @@ struct ContentView: View {
                     if presentation == .power
                         && Defaults[.showPowerStatusNotifications]
                     {
-                        CompactActivityLayout(notchWidth: vm.closedNotchSize.width, height: vm.effectiveClosedNotchHeight, maximumWidth: vm.expandedNotchSize.width) {
-                            Text(batteryModel.statusText)
-                                .font(.subheadline)
-                                .foregroundStyle(.white)
-                                .lineLimit(1)
-                            BatteryView(
-                                levelBattery: batteryModel.levelBattery,
-                                isPluggedIn: batteryModel.isPluggedIn,
-                                isCharging: batteryModel.isCharging,
-                                isInLowPowerMode: batteryModel.isInLowPowerMode,
-                                batteryWidth: 30
-                            )
-                        }
+                        CompactPowerActivityView(
+                            notchWidth: vm.closedNotchSize.width,
+                            height: vm.effectiveClosedNotchHeight,
+                            maximumWidth: vm.expandedNotchSize.width
+                        )
                       } else if presentation == .timer(finished: false), let timer = activities.current?.timer {
-                          TimelineView(.periodic(from: .now, by: 1)) { context in
+                          TimelineView(.animation(minimumInterval: 1, paused: timer.phase != .running)) { context in
                               CompactActivityLayout(notchWidth: vm.closedNotchSize.width, height: vm.effectiveClosedNotchHeight, maximumWidth: vm.expandedNotchSize.width) {
                                   Image(systemName: "timer").foregroundStyle(.orange)
                                   Text(timerText(timer.remaining(at: context.date)))
@@ -535,6 +523,30 @@ struct ContentView: View {
 
 }
 
+/// Scoped observer so routine 1% battery changes never invalidate the whole ContentView tree.
+private struct CompactPowerActivityView: View {
+    @ObservedObject private var batteryModel = BatteryStatusViewModel.shared
+    let notchWidth: CGFloat
+    let height: CGFloat
+    let maximumWidth: CGFloat
+
+    var body: some View {
+        CompactActivityLayout(notchWidth: notchWidth, height: height, maximumWidth: maximumWidth) {
+            Text(batteryModel.statusText)
+                .font(.subheadline)
+                .foregroundStyle(.white)
+                .lineLimit(1)
+            BatteryView(
+                levelBattery: batteryModel.levelBattery,
+                isPluggedIn: batteryModel.isPluggedIn,
+                isCharging: batteryModel.isCharging,
+                isInLowPowerMode: batteryModel.isInLowPowerMode,
+                batteryWidth: 30
+            )
+        }
+    }
+}
+
 /// Align visible content to the shared outer padding. Balanced, intrinsic side
 /// widths keep the physical notch centered even when one label is much longer.
 private struct CompactActivityLayout: Layout {
@@ -576,7 +588,7 @@ struct IslandCardContentTransition: ViewModifier {
 
 /// Width, height, outline and cover use the same rendered expansion. A compact
 /// content change is interpolated here too, never by a second outer frame.
-private struct IslandExpansionSurface<ExpandedContent: View>: AnimatableModifier {
+private struct IslandExpansionSurface<ExpandedContent: View>: ViewModifier, Animatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let vm: IslandViewModel
     var expansion: CGFloat
@@ -677,7 +689,7 @@ private struct IslandExpansionSurface<ExpandedContent: View>: AnimatableModifier
 
 /// Only the cover and attached badge trail the incoming music page. Expansion
 /// geometry still comes from the island's rendered progress, including reversal.
-private struct ArtworkPageOffset: AnimatableModifier {
+private struct ArtworkPageOffset: ViewModifier, Animatable {
     var position: CGFloat
     let expandedWidth: CGFloat
     let expansion: CGFloat

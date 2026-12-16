@@ -15,23 +15,22 @@ final class VolumeManager: NSObject, ObservableObject {
 
     @Published private(set) var rawVolume: Float = 0
     @Published private(set) var isMuted: Bool = false
-    @Published private(set) var lastChangeAt: Date = .distantPast
 
-    let visibleDuration: TimeInterval = 1.2
-
-    private var didInitialFetch = false
     private let step: Float32 = 1.0 / 16.0
     // Fallback software if hardware mute is not supported
     private var previousVolumeBeforeMute: Float32 = 0.2
     private var softwareMuted: Bool = false
+    private let listenerQueue = DispatchQueue(label: "AirIsland.volume.hal", qos: .userInitiated)
+    private var observedDeviceID: AudioObjectID = kAudioObjectUnknown
+    private var observedDeviceAddresses: [AudioObjectPropertyAddress] = []
+    private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var defaultDeviceListenerBlock: AudioObjectPropertyListenerBlock?
 
     private override init() {
         super.init()
         setupAudioListener()
         fetchCurrentVolume()
     }
-
-    var shouldShowOverlay: Bool { Date().timeIntervalSince(lastChangeAt) < visibleDuration }
 
     // MARK: - Public Control API
     @MainActor func increase(stepDivisor: Float = 1.0) {
@@ -123,14 +122,9 @@ final class VolumeManager: NSObject, ObservableObject {
         if !volumes.isEmpty {
             let avg = max(0, min(1, volumes.reduce(0, +) / Float32(volumes.count)))
             DispatchQueue.main.async {
-                if self.rawVolume != avg {  
-                    if self.didInitialFetch {
-                        self.lastChangeAt = Date()
-                    }
+                if self.rawVolume != avg {
+                    self.rawVolume = avg
                 }
-                self.rawVolume = avg
-                self.didInitialFetch = true
-
             }
         }
 
@@ -150,8 +144,9 @@ final class VolumeManager: NSObject, ObservableObject {
                 {
                     let newMuted = muted != 0
                     DispatchQueue.main.async {
-                        if self.isMuted != newMuted { self.lastChangeAt = Date() }
-                        self.isMuted = newMuted
+                        if self.isMuted != newMuted {
+                            self.isMuted = newMuted
+                        }
                     }
                 }
             }
@@ -159,19 +154,47 @@ final class VolumeManager: NSObject, ObservableObject {
     }
 
     private func setupAudioListener() {
+        listenerQueue.async { [weak self] in
+            guard let self else { return }
+            var defaultDevAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                guard let self else { return }
+                self.rebindDeviceListeners()
+                self.fetchCurrentVolume()
+            }
+            if AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject), &defaultDevAddr, self.listenerQueue, defaultBlock
+            ) == noErr {
+                self.defaultDeviceListenerBlock = defaultBlock
+            }
+            self.rebindDeviceListeners()
+        }
+    }
+
+    private func detachDeviceListeners() {
+        guard observedDeviceID != kAudioObjectUnknown, let block = deviceListenerBlock else { return }
+        for var addr in observedDeviceAddresses {
+            _ = AudioObjectRemovePropertyListenerBlock(observedDeviceID, &addr, listenerQueue, block)
+        }
+        observedDeviceAddresses.removeAll()
+        deviceListenerBlock = nil
+        observedDeviceID = kAudioObjectUnknown
+    }
+
+    private func rebindDeviceListeners() {
         let deviceID = systemOutputDeviceID()
+        guard deviceID != observedDeviceID else { return }
+        detachDeviceListeners()
         guard deviceID != kAudioObjectUnknown else { return }
 
-        var defaultDevAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        AudioObjectAddPropertyListenerBlock(
-            AudioObjectID(kAudioObjectSystemObject), &defaultDevAddr, nil
-        ) { _, _ in
-            self.fetchCurrentVolume()
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.fetchCurrentVolume()
         }
+        var installed: [AudioObjectPropertyAddress] = []
 
         var masterAddr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyVolumeScalar,
@@ -179,8 +202,8 @@ final class VolumeManager: NSObject, ObservableObject {
             mElement: kAudioObjectPropertyElementMain
         )
         if AudioObjectHasProperty(deviceID, &masterAddr) {
-            AudioObjectAddPropertyListenerBlock(deviceID, &masterAddr, nil) { _, _ in
-                self.fetchCurrentVolume()
+            if AudioObjectAddPropertyListenerBlock(deviceID, &masterAddr, listenerQueue, block) == noErr {
+                installed.append(masterAddr)
             }
         } else {
             for ch in [UInt32(1), UInt32(2)] {
@@ -189,10 +212,9 @@ final class VolumeManager: NSObject, ObservableObject {
                     mScope: kAudioDevicePropertyScopeOutput,
                     mElement: ch
                 )
-                if AudioObjectHasProperty(deviceID, &chAddr) {
-                    AudioObjectAddPropertyListenerBlock(deviceID, &chAddr, nil) { _, _ in
-                        self.fetchCurrentVolume()
-                    }
+                if AudioObjectHasProperty(deviceID, &chAddr),
+                   AudioObjectAddPropertyListenerBlock(deviceID, &chAddr, listenerQueue, block) == noErr {
+                    installed.append(chAddr)
                 }
             }
         }
@@ -203,10 +225,15 @@ final class VolumeManager: NSObject, ObservableObject {
             mScope: kAudioDevicePropertyScopeOutput,
             mElement: kAudioObjectPropertyElementMain
         )
-        if AudioObjectHasProperty(deviceID, &muteAddr) {
-            AudioObjectAddPropertyListenerBlock(deviceID, &muteAddr, nil) { _, _ in
-                self.fetchCurrentVolume()
-            }
+        if AudioObjectHasProperty(deviceID, &muteAddr),
+           AudioObjectAddPropertyListenerBlock(deviceID, &muteAddr, listenerQueue, block) == noErr {
+            installed.append(muteAddr)
+        }
+
+        if !installed.isEmpty {
+            observedDeviceID = deviceID
+            observedDeviceAddresses = installed
+            deviceListenerBlock = block
         }
     }
 
@@ -353,9 +380,8 @@ final class VolumeManager: NSObject, ObservableObject {
 
     private func publish(volume: Float32, muted: Bool, touchDate: Bool) {
         DispatchQueue.main.async {
-            if touchDate { self.lastChangeAt = Date() }
-            self.rawVolume = volume
-            self.isMuted = muted
+            if self.rawVolume != volume { self.rawVolume = volume }
+            if self.isMuted != muted { self.isMuted = muted }
         }
     }
 }

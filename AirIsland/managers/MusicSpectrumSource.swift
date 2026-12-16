@@ -38,13 +38,14 @@ final class MusicSpectrumSource: ObservableObject {
 /// All HAL lifecycle operations run on a serial worker, outside the UI thread.
 private final class MusicSpectrumWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "AirIsland.music-spectrum.lifecycle", qos: .utility)
-    private var poll: DispatchSourceTimer?
+    private var silenceWorkItem: DispatchWorkItem?
+    private var systemListenerBlock: AudioObjectPropertyListenerBlock?
+    private var systemListenerAddresses: [AudioObjectPropertyAddress] = []
     private var session: AnyObject?
     private var request: MusicSpectrumRequest?
     private var processIDs: [AudioObjectID] = []
     private var didAttempt = false
     private var outputDevice: AudioObjectID = kAudioObjectUnknown
-    private var lastFrame: TimeInterval = 0
     private var frame: ((MusicSpectrumRequest, [Double]) -> Void)?
     private var status: ((UUID?, MusicSpectrumCaptureStatus) -> Void)?
 
@@ -52,17 +53,14 @@ private final class MusicSpectrumWorker: @unchecked Sendable {
                    status: @escaping (UUID?, MusicSpectrumCaptureStatus) -> Void) {
         queue.async { [self] in
             stopSession()
-            poll?.cancel(); poll = nil
+            removeSystemListeners()
+            silenceWorkItem?.cancel(); silenceWorkItem = nil
             self.request = request; self.frame = frame; self.status = status
             processIDs = []; didAttempt = false
             guard request != nil else { return }
             guard #available(macOS 14.2, *) else { status(request?.id, .unsupported); return }
+            installSystemListeners()
             refresh()
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(200))
-            timer.setEventHandler { [weak self] in self?.refresh() }
-            poll = timer
-            timer.resume()
         }
     }
 
@@ -71,13 +69,59 @@ private final class MusicSpectrumWorker: @unchecked Sendable {
     func stop() {
         // Termination drains teardown before the process exits; no audio callback waits on main.
         queue.sync {
-            poll?.cancel(); poll = nil
+            removeSystemListeners()
+            silenceWorkItem?.cancel(); silenceWorkItem = nil
             stopSession()
             request = nil
         }
     }
 
+    private func installSystemListeners() {
+        guard systemListenerBlock == nil else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.refresh()
+        }
+        let selectors: [AudioObjectPropertySelector] = [
+            kAudioHardwarePropertyProcessObjectList,
+            kAudioHardwarePropertyDefaultOutputDevice
+        ]
+        var installed: [AudioObjectPropertyAddress] = []
+        for selector in selectors {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, block) == noErr {
+                installed.append(addr)
+            }
+        }
+        systemListenerAddresses = installed
+        systemListenerBlock = installed.isEmpty ? nil : block
+    }
+
+    private func removeSystemListeners() {
+        guard let block = systemListenerBlock else { return }
+        for var addr in systemListenerAddresses {
+            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, block)
+        }
+        systemListenerAddresses.removeAll()
+        systemListenerBlock = nil
+    }
+
+    private func scheduleSilenceReset(for request: MusicSpectrumRequest) {
+        silenceWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.request == request, self.session != nil else { return }
+            // Silence or a disconnected stream must not freeze an old loud frame.
+            self.frame?(request, MusicSpectrumState.quiet)
+        }
+        silenceWorkItem = item
+        queue.asyncAfter(deadline: .now() + 1.0, execute: item)
+    }
+
     private func stopSession() {
+        silenceWorkItem?.cancel(); silenceWorkItem = nil
         if #available(macOS 14.2, *), let capture = session as? MusicProcessTap { capture.stop() }
         session = nil
     }
@@ -86,32 +130,28 @@ private final class MusicSpectrumWorker: @unchecked Sendable {
         guard #available(macOS 14.2, *), let request else { return }
         let ids = MusicProcessTap.processes(for: request.bundleIdentifier)
         let device = MusicProcessTap.defaultOutputDevice()
-        if ids != processIDs || device != outputDevice || !didAttempt {
-            stopSession()
-            processIDs = ids
-            outputDevice = device
-            didAttempt = true
-            frame?(request, MusicSpectrumState.quiet)
-            guard !ids.isEmpty else { status?(request.id, .waiting); return }
-            do {
-                let capture = try MusicProcessTap(processes: ids) { [weak self] levels in
-                    // One small, rate-limited snapshot; a stale lease is checked again by the coordinator.
-                    self?.queue.async { [weak self] in
-                        guard let self, self.request == request else { return }
-                        self.lastFrame = ProcessInfo.processInfo.systemUptime
-                        self.frame?(request, levels)
-                    }
+        guard ids != processIDs || device != outputDevice || !didAttempt else { return }
+        stopSession()
+        processIDs = ids
+        outputDevice = device
+        didAttempt = true
+        frame?(request, MusicSpectrumState.quiet)
+        guard !ids.isEmpty else { status?(request.id, .waiting); return }
+        do {
+            let capture = try MusicProcessTap(processes: ids) { [weak self] levels in
+                // One small, rate-limited snapshot; a stale lease is checked again by the coordinator.
+                self?.queue.async { [weak self] in
+                    guard let self, self.request == request else { return }
+                    self.frame?(request, levels)
+                    self.scheduleSilenceReset(for: request)
                 }
-                session = capture
-                lastFrame = ProcessInfo.processInfo.systemUptime
-                status?(request.id, .capturing)
-            } catch let error as MusicTapError {
-                status?(request.id, .failed(error.code))
-            } catch { status?(request.id, .failed(-1)) }
-        } else if session != nil, ProcessInfo.processInfo.systemUptime - lastFrame > 1 {
-            // Silence or a disconnected stream must not freeze an old loud frame.
-            frame?(request, MusicSpectrumState.quiet)
-        }
+            }
+            session = capture
+            scheduleSilenceReset(for: request)
+            status?(request.id, .capturing)
+        } catch let error as MusicTapError {
+            status?(request.id, .failed(error.code))
+        } catch { status?(request.id, .failed(-1)) }
     }
 }
 
@@ -203,13 +243,15 @@ private final class MusicProcessTap {
             var pidSize = UInt32(MemoryLayout<pid_t>.size)
             var pidAddress = address(kAudioProcessPropertyPID)
             guard AudioObjectGetPropertyData(id, &pidAddress, 0, nil, &pidSize, &pid) == noErr else { return false }
-            var value: CFString? = nil
+            var unmanagedValue: Unmanaged<CFString>? = nil
             var bundleAddress = address(kAudioProcessPropertyBundleID)
-            var bundleSize = UInt32(MemoryLayout<CFString?>.size)
-            let success = withUnsafeMutablePointer(to: &value) {
+            var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            let success = withUnsafeMutablePointer(to: &unmanagedValue) {
                 AudioObjectGetPropertyData(id, &bundleAddress, 0, nil, &bundleSize, $0)
             }
-            if success == noErr, value as String? == bundle { return true }
+            if success == noErr, let cfBundle = unmanagedValue?.takeRetainedValue(), (cfBundle as String) == bundle {
+                return true
+            }
             // Helpers are accepted only when their executable belongs to the exact app bundle.
             var path = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
             guard proc_pidpath(pid, &path, UInt32(path.count)) > 0 else { return false }
